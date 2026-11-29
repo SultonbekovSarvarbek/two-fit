@@ -1312,8 +1312,10 @@ async function start() {
   }
   document.documentElement.lang = B.lang;
   // Opened from the bot's «a new membership for you» message: straight to that listing.
-  const linked = Number(new URLSearchParams(location.search).get("listing"));
+  // ... or from the «Turn on notifications» button under «Open the app»: to the alerts screen.
+  const query = new URLSearchParams(location.search), linked = Number(query.get("listing"));
   if (linked > 0) S.stack = [{ name: "listing", id: linked }];
+  else if (query.get("alerts")) S.stack = [{ name: "alerts" }];
   render();
 }
 // Brand colours for the page and for Telegram's own chrome around it; follows the user's light/dark theme.

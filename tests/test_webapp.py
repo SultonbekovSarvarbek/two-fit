@@ -333,6 +333,8 @@ async def test_app_command_only_when_configured(h):
     calls = await h.send(SELLER, "/app")
     button = calls[-1].reply_markup.inline_keyboard[0][0]
     assert button.web_app.url == "https://app.example.com/"
+    notify = calls[-1].reply_markup.inline_keyboard[1][0]  # under it: the app straight on the alerts screen
+    assert "Включить уведомления" in notify.text and notify.web_app.url == "https://app.example.com/?alerts=1"
 
 
 async def test_chat_keeps_only_the_open_app_button(h):
@@ -347,7 +349,8 @@ async def test_chat_keeps_only_the_open_app_button(h):
     assert any(type(m).__name__ == "ReplyKeyboardRemove" for m in markups)
     assert not [m for m in markups if hasattr(m, "keyboard")]
     buttons = [b for m in markups if hasattr(m, "inline_keyboard") for row in m.inline_keyboard for b in row]
-    assert len(buttons) == 4 and all(b.web_app and b.web_app.url == "https://app.example.com/" for b in buttons)
+    # each time: «Open the app», and «Turn on notifications» (the app on its alerts screen)
+    assert [b.web_app.url for b in buttons] == ["https://app.example.com/", "https://app.example.com/?alerts=1"] * 4
     assert "Выберите действие в меню" not in h.texts_to(SELLER)
 
 
