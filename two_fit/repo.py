@@ -14,7 +14,7 @@ from typing import Any
 import aiosqlite
 
 from .clubs import CLUBS, FIT, is_fit
-from .pricing import advise, normalize_prices
+from .pricing import DISCOUNT_PERCENT, advise, normalize_prices
 from .usage import DAYS_PER_MONTH, with_bonus
 
 # Uzbekistan has no DST: UTC+5 all year round.
@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS listings (
     freeze_days               INTEGER,            -- membership: unused freeze days (0 = none); NULL on old listings
     bonus_days                INTEGER NOT NULL DEFAULT 0,  -- membership: 1Fit bonus days, already added to end_date
     price_auto                INTEGER NOT NULL DEFAULT 0,  -- 1: the recommended price, lowered every day as days pass
+    long_discount             INTEGER NOT NULL DEFAULT 0,  -- 1: priced with the discount that grows from 6 to 12 months;
+                                                           -- 0: listed before it — its automatic price stays at 20% off
     payments_as_of            TEXT,               -- YYYY-MM-DD: the day payments_left was true; one fewer each month after
     screenshots               TEXT,               -- JSON list of up to 3 Telegram file ids (the first is screenshot_file_id)
     ocr                       TEXT,               -- JSON: what was read from the screenshots (end_date, tariff_days, …)
@@ -316,6 +318,8 @@ class Repo:
             await self.db.execute("ALTER TABLE listings ADD COLUMN bonus_days INTEGER NOT NULL DEFAULT 0")
         if "price_auto" not in columns:
             await self.db.execute("ALTER TABLE listings ADD COLUMN price_auto INTEGER NOT NULL DEFAULT 0")
+        if "long_discount" not in columns:  # listings made before the growing discount keep the price they had
+            await self.db.execute("ALTER TABLE listings ADD COLUMN long_discount INTEGER NOT NULL DEFAULT 0")
         if "payments_as_of" not in columns:
             await self.db.execute("ALTER TABLE listings ADD COLUMN payments_as_of TEXT")
         for column in ("screenshots", "ocr"):
@@ -569,8 +573,8 @@ class Repo:
                        paid_in_full, monthly_payment, payments_left, price, price_negotiable,
                        description, screenshot_file_id, seller_name, seller_phone, commission_accepted_price,
                        commission_percent, price_auto, payments_as_of, screenshots, ocr, status, created_at, updated_at,
-                       fee_amount, bonus_days, club)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       fee_amount, bonus_days, club, long_discount)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
                 (
                     seller_id, lang, draft["city"], self._tariff(draft), self._end(draft), *self._kind_fields(draft),
                     draft["price"], int(bool(draft.get("price_negotiable"))),
@@ -600,7 +604,7 @@ class Repo:
                        paid_in_full=?, monthly_payment=?, payments_left=?, price=?, price_negotiable=?, description=?,
                        screenshot_file_id=?, seller_name=?, seller_phone=?, commission_accepted_price=?, commission_percent=?,
                        price_auto=?, payments_as_of=?, screenshots=?, ocr=?, status=?, reject_reason=NULL, published_at=NULL, sale_reported_at=NULL, updated_at=?,
-                       bonus_days=?, club=?
+                       bonus_days=?, club=?, long_discount=1
                    WHERE id=?""",
                 (
                     lang, draft["city"], self._tariff(draft), self._end(draft), *self._kind_fields(draft), draft["price"],
@@ -1086,7 +1090,8 @@ class Repo:
             )
 
     async def reprice(self, today: date | None = None) -> int:
-        """Every day: one installment fewer for each month the seller has paid since listing, and the automatic
+        """Listings made or edited since the discount grows with the months left follow it; older ones keep 20%.
+        Every day: one installment fewer for each month the seller has paid since listing, and the automatic
         price lowered to what the days still left are worth. Listings in a deal (reserved) keep their price.
         Returns how many prices changed."""
         today = today or today_local()
@@ -1133,7 +1138,9 @@ class Repo:
         installment = listing["paid_in_full"] == 0
         a = advise(listing["end_date"], today, self.fit_prices,
                    listing["monthly_payment"] if installment else None,
-                   listing["payments_left"] if installment else None, plan_days=listing["tariff_days"])
+                   listing["payments_left"] if installment else None, plan_days=listing["tariff_days"],
+                   # a listing made before the discount grew with the months left keeps the 20% it was priced with
+                   discount=None if listing["long_discount"] else DISCOUNT_PERCENT)
         if a and a.recommended != listing["price"]:
             await self.db.execute(
                 "UPDATE listings SET price=?, commission_accepted_price=? WHERE id=?",
