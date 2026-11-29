@@ -230,6 +230,24 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
+-- «Tell me when one appears»: a buyer's club and city (or any) and top price (or any); one per buyer, club and city.
+CREATE TABLE IF NOT EXISTS alerts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    club       TEXT NOT NULL DEFAULT '',   -- '' = any club, else clubs.CLUBS
+    city       TEXT NOT NULL DEFAULT '',   -- '' = any city
+    max_price  INTEGER,                    -- сум, the price buyers see; NULL = any price
+    created_at TEXT NOT NULL,
+    UNIQUE (user_id, club, city)
+);
+-- A buyer hears about a listing once: when it is published, or later, when its price comes down to their limit.
+CREATE TABLE IF NOT EXISTS alert_hits (
+    user_id    INTEGER NOT NULL,
+    listing_id INTEGER NOT NULL,
+    sent_at    TEXT NOT NULL,
+    PRIMARY KEY (user_id, listing_id)
+);
+
 CREATE TABLE IF NOT EXISTS fit_price_checks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     checked_at TEXT NOT NULL,
@@ -262,6 +280,8 @@ class Repo:
         self.fit_prices: dict[int, int] = normalize_prices(None)
         # One connection shared by all handlers: the lock keeps transactions from interleaving.
         self._lock = asyncio.Lock()
+        # Published listings that ``reprice`` made cheaper: buyers whose limit they now fit are told (take_lowered).
+        self.lowered: list[int] = []
 
     # ------------------------------------------------------------------ setup
     async def connect(self) -> None:
@@ -407,6 +427,13 @@ class Repo:
     # --------------------------------------------------------------- listings
     async def get_listing(self, listing_id: int) -> dict[str, Any] | None:
         return await self._one("SELECT * FROM listings WHERE id=?", (listing_id,))
+
+    @staticmethod
+    def shown_price(listing: dict[str, Any]) -> int:
+        """The price buyers see (SHOWN_PRICE in SQL): installments cost monthly × payments left."""
+        if listing["paid_in_full"] == 0 and (listing["monthly_payment"] or 0) > 0 and (listing["payments_left"] or 0) > 0:
+            return listing["monthly_payment"] * listing["payments_left"]
+        return listing["price"]
 
     @staticmethod
     def is_expired(listing: dict[str, Any], today: date | None = None) -> bool:
@@ -830,6 +857,53 @@ class Repo:
         )
         return [(r["city"], r["n"]) for r in rows]
 
+    # ----------------------------------------------------------------- alerts
+    ALERTS_MAX = 5  # per buyer
+
+    async def user_alerts(self, user_id: int) -> list[dict[str, Any]]:
+        return await self._all("SELECT * FROM alerts WHERE user_id=? ORDER BY id", (user_id,))
+
+    async def save_alert(self, user_id: int, city: str, max_price: int | None, club: str = "") -> int:
+        """``city``, ``club``: '' for any; ``max_price``: None for any. The same club and city again only
+        change the price."""
+        async with self.tx():
+            row = await self._one("SELECT id FROM alerts WHERE user_id=? AND club=? AND city=?", (user_id, club, city))
+            if row:
+                await self.db.execute("UPDATE alerts SET max_price=? WHERE id=?", (max_price, row["id"]))
+                return row["id"]
+            if await self._scalar("SELECT COUNT(*) FROM alerts WHERE user_id=?", (user_id,)) >= self.ALERTS_MAX:
+                raise RepoError("limit")
+            cur = await self.db.execute(
+                "INSERT INTO alerts(user_id, club, city, max_price, created_at) VALUES (?,?,?,?,?)",
+                (user_id, club, city, max_price, now_iso()))
+            return cur.lastrowid
+
+    def take_lowered(self) -> list[int]:
+        """Listings in the catalog whose price came down since the last call (``reprice``): each is handed out once."""
+        ids, self.lowered = self.lowered, []
+        return ids
+
+    async def delete_alert(self, alert_id: int, user_id: int) -> None:
+        async with self.tx():
+            await self.db.execute("DELETE FROM alerts WHERE id=? AND user_id=?", (alert_id, user_id))
+
+    async def claim_alerts(self, listing_id: int) -> list[int]:
+        """The listing is in the catalog: who asked to hear about one like it (the club, the city, and the price
+        buyers see within their limit). Each buyer is returned once per listing, and never the seller."""
+        async with self.tx():
+            if not self.is_available(await self.get_listing(listing_id)):
+                return []
+            rows = await self._all(
+                f"""SELECT DISTINCT a.user_id FROM alerts a JOIN listings l ON l.id=?
+                    WHERE a.user_id != l.seller_id AND a.city IN ('', l.city) AND a.club IN ('', l.club)
+                      AND (a.max_price IS NULL OR a.max_price >= ({SHOWN_PRICE}))
+                      AND NOT EXISTS (SELECT 1 FROM alert_hits h WHERE h.user_id=a.user_id AND h.listing_id=l.id)
+                    ORDER BY a.user_id""", (listing_id,))
+            ts = now_iso()
+            await self.db.executemany("INSERT INTO alert_hits(user_id, listing_id, sent_at) VALUES (?,?,?)",
+                                      [(r["user_id"], listing_id, ts) for r in rows])
+            return [r["user_id"] for r in rows]
+
     # ------------------------------------------------------------------ admin
     async def listings_by_status(self, status: str | None, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
         if status:
@@ -1021,43 +1095,52 @@ class Repo:
             (LS.PENDING, LS.APPROVED, LK.MEMBERSHIP, today.isoformat()),
         )
         changed = 0
-        for listing in rows:
+        for row in rows:
             async with self.tx():
-                listing = await self.get_listing(listing["id"])  # fresh: a deal may have started meanwhile
-                if listing["status"] not in (LS.PENDING, LS.APPROVED):
-                    continue
-                left, as_of = listing["payments_left"], listing["payments_as_of"]
-                if listing["paid_in_full"] == 0 and left and as_of:
-                    paid = int((today - date.fromisoformat(as_of)).days // DAYS_PER_MONTH)
-                    if paid > 0:
-                        # the price was «monthly × payments left»: it follows the payments down
-                        derived = listing["price"] == listing["monthly_payment"] * listing["payments_left"]
-                        left = max(0, left - paid)
-                        as_of = (date.fromisoformat(as_of) + timedelta(days=round(paid * DAYS_PER_MONTH))).isoformat()
-                        if left:
-                            await self.db.execute("UPDATE listings SET payments_left=?, payments_as_of=? WHERE id=?",
-                                                  (left, as_of, listing["id"]))
-                            if derived:
-                                await self.db.execute("UPDATE listings SET price=? WHERE id=?",
-                                                      (listing["monthly_payment"] * left, listing["id"]))
-                        else:  # all paid off: from now on it is a fully paid membership
-                            await self.db.execute(
-                                "UPDATE listings SET paid_in_full=1, monthly_payment=NULL, payments_left=NULL, "
-                                "payments_as_of=NULL WHERE id=?", (listing["id"],))
-                        listing = await self.get_listing(listing["id"])
-                if not listing["price_auto"]:
-                    continue
-                installment = listing["paid_in_full"] == 0
-                a = advise(listing["end_date"], today, self.fit_prices,
-                           listing["monthly_payment"] if installment else None,
-                           listing["payments_left"] if installment else None, plan_days=listing["tariff_days"])
-                if a and a.recommended != listing["price"]:
-                    await self.db.execute(
-                        "UPDATE listings SET price=?, commission_accepted_price=? WHERE id=?",
-                        (a.recommended, a.recommended, listing["id"]))
-                    await self._log(listing["id"], None, "repriced", old=listing["price"], new=a.recommended)
-                    changed += 1
+                before = await self.get_listing(row["id"])
+                changed += await self._reprice_one(row["id"], today)
+                after = await self.get_listing(row["id"])
+                if after["status"] == LS.APPROVED and self.shown_price(after) < self.shown_price(before):
+                    self.lowered.append(row["id"])
         return changed
+
+    async def _reprice_one(self, listing_id: int, today: date) -> bool:
+        """Inside a transaction: one listing's installments and automatic price. True if the automatic price changed."""
+        listing = await self.get_listing(listing_id)  # fresh: a deal may have started meanwhile
+        if listing["status"] not in (LS.PENDING, LS.APPROVED):
+            return False
+        left, as_of = listing["payments_left"], listing["payments_as_of"]
+        if listing["paid_in_full"] == 0 and left and as_of:
+            paid = int((today - date.fromisoformat(as_of)).days // DAYS_PER_MONTH)
+            if paid > 0:
+                # the price was «monthly × payments left»: it follows the payments down
+                derived = listing["price"] == listing["monthly_payment"] * listing["payments_left"]
+                left = max(0, left - paid)
+                as_of = (date.fromisoformat(as_of) + timedelta(days=round(paid * DAYS_PER_MONTH))).isoformat()
+                if left:
+                    await self.db.execute("UPDATE listings SET payments_left=?, payments_as_of=? WHERE id=?",
+                                          (left, as_of, listing["id"]))
+                    if derived:
+                        await self.db.execute("UPDATE listings SET price=? WHERE id=?",
+                                              (listing["monthly_payment"] * left, listing["id"]))
+                else:  # all paid off: from now on it is a fully paid membership
+                    await self.db.execute(
+                        "UPDATE listings SET paid_in_full=1, monthly_payment=NULL, payments_left=NULL, "
+                        "payments_as_of=NULL WHERE id=?", (listing["id"],))
+                listing = await self.get_listing(listing["id"])
+        if not listing["price_auto"]:
+            return False
+        installment = listing["paid_in_full"] == 0
+        a = advise(listing["end_date"], today, self.fit_prices,
+                   listing["monthly_payment"] if installment else None,
+                   listing["payments_left"] if installment else None, plan_days=listing["tariff_days"])
+        if a and a.recommended != listing["price"]:
+            await self.db.execute(
+                "UPDATE listings SET price=?, commission_accepted_price=? WHERE id=?",
+                (a.recommended, a.recommended, listing["id"]))
+            await self._log(listing["id"], None, "repriced", old=listing["price"], new=a.recommended)
+            return True
+        return False
 
     async def set_fit_prices(self, prices: dict[int, int], admin_id: int | None = None) -> None:
         clean = normalize_prices(prices)

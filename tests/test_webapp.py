@@ -702,3 +702,27 @@ async def test_free_listing_paid_later_gets_the_badge_and_rises(h, api):
 def buttons_of_last(h, uid):
     from tests.harness import buttons_of
     return buttons_of(h.to(uid)[-1])
+
+
+# ------------------------------------------------------------------ alerts
+async def test_alerts_api(h, api):
+    assert (await api.call("GET", "/api/alerts", BUYER))[1] == {"items": [], "max": 5}
+    status, data = await api.call("POST", "/api/alerts", BUYER, {"club": "1fit", "city": "tashkent", "max_price": "3 000 000"})
+    assert status == 200 and data["items"] == [{"id": 1, "club": "1fit", "city": "tashkent", "max_price": 3_000_000}]
+    _, data = await api.call("POST", "/api/alerts", BUYER, {"club": "1fit", "city": "tashkent", "max_price": None})
+    assert data["items"] == [{"id": 1, "club": "1fit", "city": "tashkent", "max_price": None}]  # the same one: only the price
+    status, data = await api.call("POST", "/api/alerts", BUYER, {"club": "gold"})
+    assert status == 400 and data["field"] == "club"
+    status, data = await api.call("POST", "/api/alerts", BUYER, {"city": "moscow"})
+    assert status == 400 and data["field"] == "city"
+    status, data = await api.call("POST", "/api/alerts", BUYER, {"city": "", "max_price": "5"})
+    assert status == 400 and data["field"] == "max_price"
+
+    await api.call("POST", "/api/alerts", SELLER, {"city": ""})  # the seller's own listing is not news to them
+    await api.call("POST", "/api/alerts", STRANGER, {"club": "ozone", "city": "tashkent"})  # another club
+    lid = await publish(h, api)
+    assert await h.repo.claim_alerts(lid) == [BUYER]
+
+    await api.call("DELETE", "/api/alerts/1", STRANGER)  # someone else's alert stays
+    assert len((await api.call("GET", "/api/alerts", BUYER))[1]["items"]) == 1
+    assert (await api.call("DELETE", "/api/alerts/1", BUYER))[1]["items"] == []

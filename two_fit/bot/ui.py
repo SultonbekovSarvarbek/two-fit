@@ -69,7 +69,7 @@ def main_menu(ctx: Ctx) -> ReplyKeyboardMarkup | ReplyKeyboardRemove:
             [b("menu.catalog")],
             [b("menu.sell"), b("menu.my")],
             [b("menu.support"), b("menu.how")],
-            [b("menu.lang")],
+            [b("menu.alerts"), b("menu.lang")],
         ],
         resize_keyboard=True,
         is_persistent=True,

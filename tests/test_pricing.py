@@ -482,6 +482,16 @@ async def test_reprice_lowers_the_automatic_price_as_days_pass(h):
     assert listing["price"] == expected < first
 
 
+async def test_reprice_remembers_published_listings_that_got_cheaper(h):
+    await h.repo.touch_user(SELLER, "s", "S")
+    published, _ = await _auto_listing(h.repo)
+    await h.repo.approve(published, 900)
+    await _auto_listing(h.repo)  # still in moderation: buyers do not see it yet
+    assert await h.repo.reprice(today_local()) == 0 and h.repo.take_lowered() == []
+    assert await h.repo.reprice(today_local() + timedelta(days=30)) == 2
+    assert h.repo.take_lowered() == [published] and h.repo.take_lowered() == []  # handed out once
+
+
 async def test_reprice_leaves_typed_prices_and_sold_alone(h):
     await h.repo.touch_user(SELLER, "s", "S")
     typed, _ = await _auto_listing(h.repo, price_auto=False)

@@ -245,6 +245,9 @@ class WebApp:
         r.add_post(r"/api/listings/{id:\d+}/withdraw", self.withdraw)
         r.add_post(r"/api/listings/{id:\d+}/sold", self.sold)
         r.add_post(r"/api/listings/{id:\d+}/contact", self.contact)
+        r.add_get("/api/alerts", self.alerts)
+        r.add_post("/api/alerts", self.save_alert)
+        r.add_delete(r"/api/alerts/{id:\d+}", self.delete_alert)
         if self.cfg.payme_enabled:
             r.add_post("/payme", self.payme_rpc)  # Payme's own Basic auth, not initData
         return app
@@ -418,6 +421,43 @@ class WebApp:
             "cities": [{"code": code, "count": n} for code, n in cities],
             "clubs": [{"code": code, "count": n} for code, n in clubs],
         })
+
+    # ------------------------------------------------------------------ alerts
+    async def _alerts(self, ctx: Ctx) -> web.Response:
+        rows = await self.repo.user_alerts(ctx.user_id)
+        return web.json_response({"items": [{"id": r["id"], "club": r["club"], "city": r["city"], "max_price": r["max_price"]}
+                                            for r in rows],
+                                  "max": Repo.ALERTS_MAX})
+
+    async def alerts(self, request: web.Request) -> web.Response:
+        """«Tell me when one appears»: the buyer's clubs, cities and top prices; the bot writes in the chat."""
+        return await self._alerts(request[CTX])
+
+    async def save_alert(self, request: web.Request) -> web.Response:
+        ctx = request[CTX]
+        body = await self._json(request)
+        city = body.get("city") or ""
+        if city and city not in CITIES + LEGACY_CITIES:
+            raise ApiError(400, "bad_city", ctx.t("app.err.city"), "city")
+        club = body.get("club") or ""
+        if club and club not in CLUBS:
+            raise ApiError(400, "bad_club", ctx.t("app.err.club"), "club")
+        max_price = None
+        if body.get("max_price") not in (None, ""):  # empty: any price
+            try:
+                max_price = parse_price(str(body["max_price"]))
+            except ValidationError as e:
+                raise ApiError(400, e.code, ctx.t(f"err.{e.code}"), "max_price") from None
+        try:
+            await self.repo.save_alert(ctx.user_id, city, max_price, club)
+        except RepoError:
+            raise ApiError(409, "limit", ctx.t("alert.limit", max=Repo.ALERTS_MAX)) from None
+        return await self._alerts(ctx)
+
+    async def delete_alert(self, request: web.Request) -> web.Response:
+        ctx = request[CTX]
+        await self.repo.delete_alert(int(request.match_info["id"]), ctx.user_id)
+        return await self._alerts(ctx)
 
     async def listing(self, request: web.Request) -> web.Response:
         ctx = request[CTX]
